@@ -22,6 +22,7 @@
 #pragma once
 #include <string>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <iostream>
@@ -86,6 +87,7 @@
 union ComboAddress {
   struct sockaddr_in sin4;
   struct sockaddr_in6 sin6;
+  struct sockaddr_un sun;
 
   bool operator==(const ComboAddress& rhs) const
   {
@@ -93,6 +95,8 @@ union ComboAddress {
       return false;
     if(sin4.sin_family == AF_INET)
       return sin4.sin_addr.s_addr == rhs.sin4.sin_addr.s_addr;
+    else if (sun.sun_family == AF_UNIX)
+      return strncmp(sun.sun_path, rhs.sun.sun_path, std::size(sun.sun_path)) == 0;
     else
       return memcmp(&sin6.sin6_addr.s6_addr, &rhs.sin6.sin6_addr.s6_addr, sizeof(sin6.sin6_addr.s6_addr))==0;
   }
@@ -106,6 +110,8 @@ union ComboAddress {
   {
     if(sin4.sin_family == 0) {
       return false;
+    } else if (sun.sun_family == AF_UNIX) {
+      return strncmp(sun.sun_path, rhs.sun.sun_path, std::size(sun.sun_path)) < 0;
     }
     if(std::tie(sin4.sin_family, sin4.sin_port) < std::tie(rhs.sin4.sin_family, rhs.sin4.sin_port))
       return true;
@@ -132,8 +138,10 @@ union ComboAddress {
       if (ca.sin4.sin_family == AF_INET) {
         start = reinterpret_cast<const unsigned char*>(&ca.sin4.sin_addr.s_addr);
         len = 4;
-      }
-      else {
+      } else if (ca.sun.sun_family == AF_UNIX) {
+        start = (const unsigned char*)&ca.sun.sun_path[0];
+        len = strnlen(&ca.sun.sun_path[0], std::size(ca.sun.sun_path));
+      } else {
         start = reinterpret_cast<const unsigned char*>(&ca.sin6.sin6_addr.s6_addr);
         len = 16;
       }
@@ -151,6 +159,8 @@ union ComboAddress {
         return false;
       if(a.sin4.sin_family == AF_INET)
         return a.sin4.sin_addr.s_addr < b.sin4.sin_addr.s_addr;
+      else if (a.sun.sun_family == AF_UNIX)
+        return strncmp(a.sun.sun_path, b.sun.sun_path, std::size(a.sun.sun_path)) < 0;
       else
         return memcmp(&a.sin6.sin6_addr.s6_addr, &b.sin6.sin6_addr.s6_addr, sizeof(a.sin6.sin6_addr.s6_addr)) < 0;
     }
@@ -164,6 +174,8 @@ union ComboAddress {
         return false;
       if(a.sin4.sin_family == AF_INET)
         return a.sin4.sin_addr.s_addr == b.sin4.sin_addr.s_addr;
+      else if (a.sun.sun_family == AF_UNIX)
+        return !strncmp(a.sun.sun_path, b.sun.sun_path, std::size(a.sun.sun_path));
       else
         return !memcmp(&a.sin6.sin6_addr.s6_addr, &b.sin6.sin6_addr.s6_addr, sizeof(a.sin6.sin6_addr.s6_addr));
     }
@@ -174,6 +186,8 @@ union ComboAddress {
   {
     if(sin4.sin_family == AF_INET)
       return sizeof(sin4);
+    else if (sun.sun_family == AF_UNIX)
+      return sizeof(sun);
     else
       return sizeof(sin6);
   }
@@ -185,6 +199,7 @@ union ComboAddress {
     sin4.sin_port=0;
     sin6.sin6_scope_id = 0;
     sin6.sin6_flowinfo = 0;
+    sun.sun_path[0] = '\0';
   }
 
   ComboAddress(const struct sockaddr *sa, socklen_t salen) {
@@ -200,24 +215,39 @@ union ComboAddress {
   };
 
   void setSockaddr(const struct sockaddr *sa, socklen_t salen) {
-    if (salen > sizeof(struct sockaddr_in6)) throw PDNSException("ComboAddress can't handle other than sockaddr_in or sockaddr_in6");
+    if (salen > sizeof(*this)) throw PDNSException("ComboAddress can't handle other than sockaddr_in or sockaddr_in6 or sockaddr_un");
     memcpy(this, sa, salen);
   }
 
   // 'port' sets a default value in case 'str' does not set a port
-  explicit ComboAddress(const string& str, uint16_t port=0)
+  explicit ComboAddress(const string& str, uint16_t port=0, bool tcp = false)
   {
-    memset(&sin6, 0, sizeof(sin6));
-    sin4.sin_family = AF_INET;
-    sin4.sin_port = 0;
-    if(makeIPv4sockaddr(str, &sin4)) {
-      sin6.sin6_family = AF_INET6;
-      if(makeIPv6sockaddr(str, &sin6) < 0)
-        throw PDNSException("Unable to convert presentation address '"+ str +"'");
+    memset(&sun, 0, sizeof(sun));
+    if (!str.compare(0, std::size("unix:")-1, "unix:")) {
+      const char* suffix = ".udp.sock";
+      if (tcp)
+        suffix = ".tcp.sock";
 
+      sun.sun_family = AF_UNIX;
+      if (str.size() + std::size(".udp.sock") > std::size(sun.sun_path)) {
+        throw PDNSException("Bad UNIX socket path: " + str);
+      }
+
+      strcpy(&sun.sun_path[0], str.c_str() + std::size("unix:")-1);
+      strcat(&sun.sun_path[0], suffix);
+
+    } else {
+      sin4.sin_family = AF_INET;
+      sin4.sin_port = 0;
+      if(makeIPv4sockaddr(str, &sin4)) {
+        sin6.sin6_family = AF_INET6;
+        if(makeIPv6sockaddr(str, &sin6) < 0)
+          throw PDNSException("Unable to convert presentation address '"+ str +"'");
+
+      }
+      if(!sin4.sin_port) // 'str' overrides port!
+        sin4.sin_port=htons(port);
     }
-    if(!sin4.sin_port) // 'str' overrides port!
-      sin4.sin_port=htons(port);
   }
 
   bool isIPv6() const
@@ -227,6 +257,10 @@ union ComboAddress {
   bool isIPv4() const
   {
     return sin4.sin_family == AF_INET;
+  }
+  bool isUnix() const
+  {
+    return sun.sun_family == AF_UNIX;
   }
 
   bool isMappedIPv4()  const
@@ -265,6 +299,10 @@ union ComboAddress {
   {
     char host[1024];
     int retval = 0;
+
+    if (sun.sun_family == AF_UNIX)
+      return string(sun.sun_path);
+
     if(sin4.sin_family && !(retval = getnameinfo(reinterpret_cast<const struct sockaddr*>(this), getSocklen(), host, sizeof(host),0, 0, NI_NUMERICHOST)))
       return string(host);
     else
@@ -311,7 +349,9 @@ union ComboAddress {
 
   string toStringWithPort() const
   {
-    if(sin4.sin_family==AF_INET)
+    if (sin4.sin_family==AF_UNIX)
+      return toString();
+    else if(sin4.sin_family==AF_INET)
       return toString() + ":" + std::to_string(ntohs(sin4.sin_port));
     else
       return "["+toString() + "]:" + std::to_string(ntohs(sin4.sin_port));
@@ -482,8 +522,10 @@ public:
 
   Netmask(const ComboAddress& network, uint8_t bits=0xff): d_network(network)
   {
-    d_network.sin4.sin_port = 0;
-    setBits(network.isIPv4() ? std::min(bits, static_cast<uint8_t>(32)) : std::min(bits, static_cast<uint8_t>(128)));
+    if (!d_network.isUnix()) {
+      d_network.sin4.sin_port = 0;
+      setBits(network.isIPv4() ? std::min(bits, static_cast<uint8_t>(32)) : std::min(bits, static_cast<uint8_t>(128)));
+    }
   }
 
   Netmask(const sockaddr_in* network, uint8_t bits = 0xff): d_network(network)
@@ -613,6 +655,11 @@ public:
   uint8_t getBits() const
   {
     return d_bits;
+  }
+
+  bool isUnix() const
+  {
+    return d_network.sin4.sin_family == AF_UNIX;
   }
 
   bool isIPv6() const
@@ -1294,6 +1341,11 @@ private:
   const node_type* lookupImpl(const key_type& value, uint8_t max_bits) const {
     TreeNode *node = nullptr;
 
+    if (value.isUnix()) {
+      // do not match unix socket addresses
+      return nullptr;
+    }
+    
     if (value.isIPv4())
       node = d_root->left.get();
     else if (value.isIPv6())

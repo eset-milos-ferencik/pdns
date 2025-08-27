@@ -1050,7 +1050,7 @@ void makeTCPServerSockets(deferredAdd_t& deferredAdds, std::set<int>& tcpSockets
 #endif
   const uint16_t defaultLocalPort = ::arg().asNum("local-port");
   for (const auto& localAddress : localAddresses) {
-    ComboAddress address{localAddress, defaultLocalPort};
+    ComboAddress address{localAddress, defaultLocalPort, true};
     const int socketFd = socket(address.sin6.sin6_family, SOCK_STREAM, 0);
     if (socketFd < 0) {
       throw PDNSException("Making a TCP server socket for resolver: " + stringerror());
@@ -1059,7 +1059,7 @@ void makeTCPServerSockets(deferredAdd_t& deferredAdds, std::set<int>& tcpSockets
     setCloseOnExec(socketFd);
 
     int tmp = 1;
-    if (setsockopt(socketFd, SOL_SOCKET, SO_REUSEADDR, &tmp, sizeof tmp) < 0) {
+    if (address.sin6.sin6_family != AF_UNIX && setsockopt(socketFd, SOL_SOCKET, SO_REUSEADDR, &tmp, sizeof tmp) < 0) {
       int err = errno;
       SLOG(g_log << Logger::Error << "Setsockopt failed for TCP listening socket" << endl,
            log->error(Logr::Critical, err, "Setsockopt failed for TCP listening socket"));
@@ -1116,7 +1116,14 @@ void makeTCPServerSockets(deferredAdd_t& deferredAdds, std::set<int>& tcpSockets
 #endif
     }
 
-    socklen_t socklen = address.sin4.sin_family == AF_INET ? sizeof(address.sin4) : sizeof(address.sin6);
+    // in case of unix socket, unlink it first before we try to bind
+    if (address.sin4.sin_family == AF_UNIX) {
+      if (::unlink(address.sun.sun_path) != 0 && errno != ENOENT) {
+        throw PDNSException("Failed to delete existing unix socket " + address.toString());
+      }
+    }
+
+    socklen_t socklen = address.getSocklen();
     if (::bind(socketFd, reinterpret_cast<struct sockaddr*>(&address), socklen) < 0) { // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
       throw PDNSException("Binding TCP server socket for " + address.toStringWithPort() + ": " + stringerror());
     }

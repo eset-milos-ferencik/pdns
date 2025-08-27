@@ -2403,7 +2403,7 @@ static void handleNewUDPQuestion(int fd, FDMultiplexer::funcparam_t& /* var */) 
     bool proxyProto = false;
     proxyProtocolValues.clear();
     data.resize(maxIncomingQuerySize);
-    fromaddr.sin6.sin6_family = AF_INET6; // this makes sure fromaddr is big enough
+    fromaddr.sin6.sin6_family = AF_UNIX; // this makes sure fromaddr is big enough
     fillMSGHdr(&msgh, &iov, &cbuf, sizeof(cbuf), &data[0], data.size(), &fromaddr);
 
     if ((len = recvmsg(fd, &msgh, 0)) >= 0) {
@@ -2493,7 +2493,7 @@ static void handleNewUDPQuestion(int fd, FDMultiplexer::funcparam_t& /* var */) 
       }
 
       BOOST_STATIC_ASSERT(offsetof(sockaddr_in, sin_port) == offsetof(sockaddr_in6, sin6_port));
-      if (!fromaddr.sin4.sin_port) { // also works for IPv6
+      if (fromaddr.sin4.sin_family != AF_UNIX && !fromaddr.sin4.sin_port) { // also works for IPv6
         if (!g_quiet) {
           SLOG(g_log << Logger::Error << "[" << MT->getTid() << "] dropping UDP query from " << fromaddr.toStringWithPort() << ", can't deal with port 0" << endl,
                g_slogudpin->info(Logr::Error, "Dropping UDP query can't deal with port 0", "remote", Logging::Loggable(fromaddr)));
@@ -2659,7 +2659,7 @@ void makeUDPServerSockets(deferredAdd_t& deferredAdds, Logr::log_t log)
            log->error(Logr::Error, e.what(), "Exception while setting socket buffer size"));
     }
 
-    if (g_reusePort) {
+    if (address.sin6.sin6_family != AF_UNIX && g_reusePort) {
 #if defined(SO_REUSEPORT_LB)
       try {
         SSetsockopt(socketFd, SOL_SOCKET, SO_REUSEPORT_LB, 1);
@@ -2683,6 +2683,13 @@ void makeUDPServerSockets(deferredAdd_t& deferredAdds, Logr::log_t log)
     catch (const std::exception& e) {
       SLOG(g_log << Logger::Warning << "Failed to set IP_MTU_DISCOVER on UDP server socket: " << e.what() << endl,
            log->error(Logr::Warning, e.what(), "Failed to set IP_MTU_DISCOVER on UDP server socket"));
+    }
+
+    // in case of unix socket, unlink it first before we try to bind
+    if (address.sin4.sin_family == AF_UNIX) {
+      if (::unlink(address.sun.sun_path) != 0 && errno != ENOENT) {
+        throw PDNSException("Failed to delete existing unix socket " + address.toString());
+      }
     }
 
     socklen_t socklen = address.getSocklen();
